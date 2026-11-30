@@ -13,8 +13,8 @@ from functools import lru_cache
 
 import streamlit as st
 
-from embed_playground.backends import DenseBackend, evaluate, rank_query
 from embed_playground.core import TfidfIndex
+from embed_playground.eval import dense_backend, evaluate, rank
 from embed_playground.report import render_snippet
 
 st.set_page_config(page_title="embed-playground", page_icon="🔍", layout="wide")
@@ -34,17 +34,10 @@ def _docs():
     return load_corpus()
 
 
-@st.cache_resource
-def get_dense() -> DenseBackend | None:
-    try:
-        return DenseBackend()
-    except Exception:  # noqa: BLE001 - graceful degradation
-        return None
-
-
-docs = _docs()
+# The deep module decides whether the dense tier is usable; the playground
+# crosses that seam to build the engine and the tier list itself.
+dense = dense_backend()
 index = get_index()
-dense = get_dense()
 tiers = ["lexical", "hybrid"] + (["dense"] if dense else [])
 
 with st.sidebar:
@@ -71,7 +64,7 @@ query = st.text_input("Search the corpus", value=st.session_state.get("query", "
 
 if query.strip():
     try:
-        results = rank_query(tier, index, dense, query.strip(), top_k=top_k)
+        results = rank(query.strip(), tier, top_k=top_k)
         st.subheader(f"Results — {tier}")
         if not results:
             st.info("No results (lexical tier found no in-vocabulary terms).")

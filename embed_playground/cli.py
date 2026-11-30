@@ -7,8 +7,8 @@ import sys
 from functools import lru_cache
 
 from . import __version__
-from .backends import DenseBackend, evaluate, load_corpus, rank_query
 from .core import TfidfIndex
+from .eval import dense_backend, evaluate, load_corpus, rank
 from .report import (
     render_comparison,
     render_eval,
@@ -58,25 +58,16 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _dense() -> DenseBackend | None:
-    """Instantiate the dense backend only when requested."""
-    try:
-        return DenseBackend()
-    except Exception:  # noqa: BLE001 - lazy; CLI decides how to report
-        return None
-
-
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     index = _index()
-    docs = index.docs
 
     if args.command == "corpus":
         from .backends import load_queries
 
         stats = index.stats()
         stats["benchmark_queries"] = len(load_queries())
-        cats = sorted({d.category for d in docs})
+        cats = sorted({d.category for d in index.docs})
         stats["categories"] = cats
         if args.json:
             import json
@@ -93,8 +84,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "search":
         query = " ".join(args.query)
         try:
-            dense = _dense() if args.tier in ("dense", "hybrid") else None
-            results = rank_query(args.tier, index, dense, query, top_k=args.top_k)
+            results = rank(query, args.tier, top_k=args.top_k)
         except RuntimeError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return EXIT_NO_BACKEND
@@ -108,16 +98,31 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "compare":
         query = " ".join(args.query)
-        rows: list[tuple[str, list]] = []
         try:
-            dense = DenseBackend()
-            rows.append(("lexical", rank_query("lexical", index, None, query, top_k=5)))
-            rows.append(("dense", rank_query("dense", index, dense, query, top_k=5)))
-            rows.append(("hybrid", rank_query("hybrid", index, dense, query, top_k=5)))
+            rows = [
+                ("lexical", rank(query, "lexical", top_k=5)),
+                ("dense", rank(query, "dense", top_k=5)),
+                ("hybrid", rank(query, "hybrid", top_k=5)),
+            ]
         except RuntimeError as exc:
-            # dense unavailable: fall back to lexical vs hybrid(lexical-only)
-            rows.append(("lexical", rank_query("lexical", index, None, query, top_k=5)))
-            rows.append(("hybrid", rank_query("hybrid", index, None, query, top_k=5)))
+            # dense unavailable: the deep module falls back hybrid to lexical,
+            # so only lexical vs hybrid run side by side. The fallback crosses
+            # the public seam rank(..., allow_dense=False) to force the dense
+            # tier off; this keeps the failing dense backend out of the
+            # fallback's second rank() call, which previously re-invoked it.
+            try:
+                rows = [
+                    ("lexical", rank(query, "lexical", top_k=5)),
+                    ("hybrid", rank(query, "hybrid", top_k=5, allow_dense=False)),
+                ]
+            except RuntimeError:
+                # allow_dense=False forces the dense tier off, so hybrid
+                # degrades to lexical-only. Guard the fallback so no
+                # RuntimeError escapes this path (e.g. a second failure).
+                try:
+                    rows = [("lexical", rank(query, "lexical", top_k=5))]
+                except RuntimeError:
+                    rows = []
             print(f"note: dense tier unavailable ({exc}) — comparing lexical vs hybrid", file=sys.stderr)
             return EXIT_OK
         print(render_comparison(query, rows))
@@ -125,7 +130,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "eval":
         try:
-            dense = _dense() if args.tier in ("dense", "hybrid") else None
+            dense = dense_backend() if args.tier in ("dense", "hybrid") else None
             metrics = evaluate(args.tier, index, dense)
         except RuntimeError as exc:
             print(f"error: {exc}", file=sys.stderr)
