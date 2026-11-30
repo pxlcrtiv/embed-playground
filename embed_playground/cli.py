@@ -124,6 +124,7 @@ def main(argv: list[str] | None = None) -> int:
                 except RuntimeError:
                     rows = []
             print(f"note: dense tier unavailable ({exc}) — comparing lexical vs hybrid", file=sys.stderr)
+            print(render_comparison(query, rows))
             return EXIT_OK
         print(render_comparison(query, rows))
         return EXIT_OK
