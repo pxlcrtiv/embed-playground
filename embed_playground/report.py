@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 
-from .backends import EvalMetrics
 from .core import Doc
+from .eval import EvalMetrics
 
 
 def render_results(query: str, tier: str, results: list[tuple[Doc, float]], top_k: int) -> str:
