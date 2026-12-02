@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import argparse
 import sys
-from functools import lru_cache
 
 from . import __version__
-from .core import TfidfIndex
-from .eval import dense_backend, evaluate, load_corpus, rank
+from .eval import dense_backend, evaluate, rank
+from .eval import index as _eval_index
 from .report import (
     render_comparison,
     render_eval,
@@ -22,9 +21,10 @@ TIERS = ("lexical", "dense", "hybrid")
 EXIT_OK, EXIT_NO_BACKEND, EXIT_ERROR = 0, 2, 1
 
 
-@lru_cache(maxsize=1)
-def _index() -> TfidfIndex:
-    return TfidfIndex(load_corpus())
+# The cached TF-IDF index has a single owner (embed_playground.eval.index).
+# Keep `_index` as a backward-compatible alias so cli._index() and any
+# callers/tests that reference it keep working, while sharing one cache.
+_index = _eval_index
 
 
 def build_parser() -> argparse.ArgumentParser:
