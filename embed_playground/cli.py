@@ -8,7 +8,15 @@ from functools import lru_cache
 
 from . import __version__
 from .core import TfidfIndex
-from .eval import dense_backend, evaluate, load_corpus, rank
+from .eval import (
+    TIERS,
+    compare,
+    compare_exit_code,
+    dense_backend,
+    evaluate,
+    load_corpus,
+    rank,
+)
 from .report import (
     render_comparison,
     render_eval,
@@ -18,7 +26,6 @@ from .report import (
     render_snippet,
 )
 
-TIERS = ("lexical", "dense", "hybrid")
 EXIT_OK, EXIT_NO_BACKEND, EXIT_ERROR = 0, 2, 1
 
 
@@ -98,36 +105,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "compare":
         query = " ".join(args.query)
-        try:
-            rows = [
-                ("lexical", rank(query, "lexical", top_k=5)),
-                ("dense", rank(query, "dense", top_k=5)),
-                ("hybrid", rank(query, "hybrid", top_k=5)),
-            ]
-        except RuntimeError as exc:
-            # dense unavailable: the deep module falls back hybrid to lexical,
-            # so only lexical vs hybrid run side by side. The fallback crosses
-            # the public seam rank(..., allow_dense=False) to force the dense
-            # tier off; this keeps the failing dense backend out of the
-            # fallback's second rank() call, which previously re-invoked it.
-            try:
-                rows = [
-                    ("lexical", rank(query, "lexical", top_k=5)),
-                    ("hybrid", rank(query, "hybrid", top_k=5, allow_dense=False)),
-                ]
-            except RuntimeError:
-                # allow_dense=False forces the dense tier off, so hybrid
-                # degrades to lexical-only. Guard the fallback so no
-                # RuntimeError escapes this path (e.g. a second failure).
-                try:
-                    rows = [("lexical", rank(query, "lexical", top_k=5))]
-                except RuntimeError:
-                    rows = []
-            print(f"note: dense tier unavailable ({exc}) — comparing lexical vs hybrid", file=sys.stderr)
-            print(render_comparison(query, rows))
-            return EXIT_OK
-        print(render_comparison(query, rows))
-        return EXIT_OK
+        results = compare(query, top_k=args.top_k)
+        print(render_comparison(query, results))
+        return compare_exit_code(results)
 
     if args.command == "eval":
         try:
@@ -148,7 +128,10 @@ def main(argv: list[str] | None = None) -> int:
         import importlib.util
 
         if importlib.util.find_spec("streamlit") is None:
-            print("error: streamlit not installed — pip install 'embed-playground[app]'", file=sys.stderr)
+            print(
+                "error: streamlit not installed — pip install 'embed-playground[app]'",
+                file=sys.stderr,
+            )
             return EXIT_NO_BACKEND
         import subprocess
 

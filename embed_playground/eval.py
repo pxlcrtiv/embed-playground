@@ -4,9 +4,15 @@ Deep module: owns the retrieval pipeline behind one public seam.
 
 Public interface (depth):
     EvalMetrics               - benchmark results (unchanged)
-    rank(query, tier, top_k)  - the DEEP interface. It owns corpus loading,
-                                index construction, dense-tier availability
-                                detection and the hybrid fallback policy.
+    rank(query, tier, top_k)  - the DEEP single-query interface. It owns corpus
+                                loading, index construction, dense-tier
+                                availability detection and the hybrid fallback
+                                policy.
+    compare(query, top_k)     - the multi-tier interface. Runs every tier
+                                independently and returns one TierResult per
+                                tier with status/reason, so a fallback is
+                                labelled instead of looking like a fusion.
+                                This replaces the CLI's nested retry loop.
     dense_available()         - the single "is the dense tier available?"
                                 decision (the module's seam).
     set_dense_adapter(adapter)
@@ -17,7 +23,8 @@ Public interface (depth):
 Locality: the "is the dense tier available?" decision used to leak across
 cli.py (_dense), app.py (get_dense) and the ranker (rank_query checked the
 backend itself). Every caller now crosses into this module; rank() makes the
-decision itself. rank_query is kept as a thin backward-compatible wrapper.
+decision itself and compare() owns the multi-tier policy. rank_query is kept
+as a thin backward-compatible wrapper.
 
 Availability policy (degraded by default): the optional dense tier is only
 provisioned when it is safe to do so. A broken or missing sentence-transformers
@@ -30,19 +37,53 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from functools import lru_cache
+from typing import Literal
 
 from .core import Doc, TfidfIndex, rank_by_score, rrf_score
 from .data import load_corpus, load_queries
 from .dense import DenseBackend
 
 __all__ = [
+    "STATUS_DEGRADED",
+    "STATUS_ERRORED",
+    "STATUS_OK",
+    "TIERS",
     "EvalMetrics",
+    "TierResult",
+    "compare",
+    "compare_exit_code",
     "dense_available",
     "evaluate",
     "rank",
     "rank_query",
     "set_dense_adapter",
 ]
+
+TierStatus = Literal["ok", "degraded", "errored"]
+
+STATUS_OK: TierStatus = "ok"
+STATUS_DEGRADED: TierStatus = "degraded"
+STATUS_ERRORED: TierStatus = "errored"
+
+# The one tier list: the CLI, the comparison routine and the renderer cannot
+# disagree about which tiers exist or in what order they are reported.
+TIERS: tuple[str, ...] = ("lexical", "dense", "hybrid")
+
+
+@dataclass(frozen=True)
+class TierResult:
+    """One tier of a comparison, with the status the CLI is allowed to show.
+
+    status is STATUS_OK (ran as advertised), STATUS_DEGRADED (ran on a
+    fallback and is not what it advertises) or STATUS_ERRORED (failed to
+    run). reason explains every non-ok tier; results is empty for an
+    unavailable dense tier and for a tier that errored.
+    """
+
+    tier: str
+    status: TierStatus
+    results: tuple[tuple[Doc, float], ...] = ()
+    reason: str = ""
 
 
 @dataclass
@@ -90,6 +131,23 @@ def _index() -> TfidfIndex:
     return TfidfIndex(load_corpus())
 
 
+def _dense_status() -> tuple[bool, str]:
+    """The availability decision, with the reason a reporting caller can show.
+
+    Returns (available, reason). The reason is empty when available; when not,
+    it carries the underlying error so a caller can phrase the tier-specific
+    reason ("dense unavailable: ...").
+    """
+    if _DENSE_ADAPTER is not None:
+        return True, ""
+    try:
+        import sentence_transformers  # noqa: F401
+
+        return True, ""
+    except (ImportError, OSError, RuntimeError) as exc:
+        return False, str(exc) or type(exc).__name__
+
+
 def dense_available() -> bool:
     """The single owner of the "is the dense tier available?" decision.
 
@@ -107,14 +165,7 @@ def dense_available() -> bool:
     The tuple covers the reported failure modes without a blind Exception
     handler (ruff BLE001).
     """
-    if _DENSE_ADAPTER is not None:
-        return True
-    try:
-        import sentence_transformers  # noqa: F401
-
-        return True
-    except (ImportError, OSError, RuntimeError):
-        return False
+    return _dense_status()[0]
 
 
 def dense_backend() -> DenseBackend | None:
@@ -145,6 +196,7 @@ def _dense_backend() -> DenseBackend | None:
 # ---------------------------------------------------------------------------
 # Ranking: shallow legacy wrapper, then the deep interface, then the policy.
 # ---------------------------------------------------------------------------
+
 
 def _rank_impl(
     query: str,
@@ -191,7 +243,9 @@ def rank_query(
     return _rank_impl(query, tier, index, dense, top_k)
 
 
-def rank(query: str, tier: str, top_k: int = 50, allow_dense: bool = True) -> list[tuple[Doc, float]]:
+def rank(
+    query: str, tier: str, top_k: int = 50, allow_dense: bool = True
+) -> list[tuple[Doc, float]]:
     """DEEP interface: rank one query with the requested tier.
 
     Ownership (depth): this module loads the corpus (load_corpus) and constructs
@@ -209,10 +263,11 @@ def rank(query: str, tier: str, top_k: int = 50, allow_dense: bool = True) -> li
         query: The search query.
         tier: One of "lexical", "dense", "hybrid".
         top_k: Maximum number of results to return.
-        allow_dense: When False, forces the dense tier off so the hybrid tier
-            degrades to lexical-only RRF (deterministic). The dense tier still
-            raises RuntimeError when the dense backend is unavailable.
-            Default True.
+        allow_dense: Low-level override. When False, forces the dense tier off so
+            the hybrid tier degrades to lexical-only RRF (deterministic). The
+            dense tier still raises RuntimeError when the dense backend is
+            unavailable. compare() owns the multi-tier degradation policy and
+            does not use this flag. Default True.
 
     Raises:
         RuntimeError: when the requested tier needs the dense tier and the
@@ -226,19 +281,78 @@ def rank(query: str, tier: str, top_k: int = 50, allow_dense: bool = True) -> li
         # transformers install can never raise here.
         return index.search(query, top_k=top_k)
     if not allow_dense:
-        # Force the dense tier off: hybrid degrades to lexical-only RRF,
-        # dense still raises RuntimeError (unavailable). This small public
-        # capability is the seam the CLI's degenerate compare path crosses
-        # instead of reaching into _rank_impl directly, and it keeps the
-        # failing dense backend out of the fallback's second rank() call.
+        # Low-level override: force the dense tier off so a single query gets
+        # lexical-only RRF. The multi-tier compare() owns the degradation
+        # policy and passes the backend explicitly; it does not use this flag.
         return _rank_impl(query, tier, index, None, top_k)
     dense = dense_backend()
     return _rank_impl(query, tier, index, dense, top_k)
 
 
-def evaluate(
-    tier: str, index: TfidfIndex, dense: DenseBackend | None = None
-) -> EvalMetrics:
+def compare(query: str, top_k: int = 5) -> list[TierResult]:
+    """Run every tier for one query, independently, and report what happened.
+
+    Ownership (depth): this is the multi-tier comparison the CLI used to own
+    with three nested try/excepts and four rank() calls. Here the routine
+    decides the dense backend once, runs each tier independently, and never
+    lets one tier's failure change the tier set or abort the others. A tier
+    that ran on a fallback is STATUS_DEGRADED with its reason; a tier that
+    failed to run is STATUS_ERRORED. Only a true ok tier carries scores that
+    mean what the tier name says.
+
+    The renderer labels degraded/errored tiers instead of printing a number
+    that looks like a fusion, and the CLI maps the worst tier to an exit code.
+
+    Args:
+        query: The search query.
+        top_k: Maximum number of results per tier.
+
+    Returns:
+        One TierResult per tier in TIERS order.
+    """
+    index = _index()
+    dense = dense_backend()
+    dense_reason = ""
+    if dense is None:
+        _, dense_reason = _dense_status()
+
+    results: list[TierResult] = []
+    for tier in TIERS:
+        if tier == "dense" and dense is None:
+            results.append(
+                TierResult(
+                    tier,
+                    STATUS_DEGRADED,
+                    (),
+                    f"dense unavailable: {dense_reason}",
+                )
+            )
+            continue
+        try:
+            ranked = _rank_impl(query, tier, index, dense, top_k)
+        except Exception as exc:  # noqa: BLE001 - one tier must not abort the comparison
+            results.append(TierResult(tier, STATUS_ERRORED, (), str(exc)))
+            continue
+        if tier == "hybrid" and dense is None:
+            results.append(
+                TierResult(
+                    tier,
+                    STATUS_DEGRADED,
+                    tuple(ranked),
+                    "dense unavailable; lexical-only RRF, not a fusion",
+                )
+            )
+        else:
+            results.append(TierResult(tier, STATUS_OK, tuple(ranked)))
+    return results
+
+
+def compare_exit_code(results: list[TierResult]) -> int:
+    """Exit status for a comparison: 0 unless a tier errored."""
+    return 0 if all(r.status != STATUS_ERRORED for r in results) else 1
+
+
+def evaluate(tier: str, index: TfidfIndex, dense: DenseBackend | None = None) -> EvalMetrics:
     """Recall@5 and MRR over the bundled benchmark for one tier.
 
     The evaluation still takes the index and the dense backend from the
