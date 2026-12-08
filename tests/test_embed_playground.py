@@ -10,6 +10,7 @@ DenseBackend).
 from __future__ import annotations
 
 import json
+import re
 
 import pytest
 
@@ -18,6 +19,9 @@ from embed_playground.backends import load_corpus as backends_load_corpus
 from embed_playground.backends import load_queries as backends_load_queries
 from embed_playground.core import TfidfIndex, rank_by_score, rrf_score, tokenize
 from embed_playground.eval import (
+    STATUS_DEGRADED,
+    STATUS_OK,
+    compare,
     dense_available,
     rank,
     set_dense_adapter,
@@ -26,6 +30,7 @@ from embed_playground.eval import (
 CORPUS = backends_load_corpus()
 INDEX = TfidfIndex(CORPUS)
 QUERIES = backends_load_queries()
+
 
 # ---------------------------------------------------------------------------
 # tokenizer
@@ -277,21 +282,43 @@ def test_cli_search_dense_unavailable(capsys):
     assert "dense" in capsys.readouterr().err
 
 
+# ---------------------------------------------------------------------------
+# compare: the deep module owns the multi-tier policy and reports a status per
+# tier, so a fallback is labelled instead of looking like a real fusion.
+# ---------------------------------------------------------------------------
+def _tier_block(output: str, tier: str) -> str:
+    """Return one [tier] block from a compare render (test helper)."""
+    match = re.search(rf"^  \[{tier}\].*?(?=^  \[|\Z)", output, re.MULTILINE | re.DOTALL)
+    return match.group(0) if match else ""
+
+
+def _rank_lines(block: str) -> int:
+    """Count ranked rows in a compare tier block (test helper)."""
+    return sum(1 for line in block.splitlines() if re.match(r"^    \d+\. ", line))
+
+
 def test_cli_compare_falls_back_without_dense(capsys):
-    # Dense unavailable: the deep module's hybrid fallback keeps lexical vs
-    # hybrid (lexical-only) side by side.
+    # Dense unavailable: the deep module labels dense and hybrid degraded in
+    # the table itself, and the CLI exits 0 with an honest lexical vs hybrid
+    # table instead of a stderr-only warning.
     from embed_playground.cli import main
 
-    assert main(["compare", "flash loan"]) == 0
-    err = capsys.readouterr().err
-    assert "dense" in err and "lexical vs hybrid" in err
+    assert main(["compare", "flash loan", "--top-k", "3"]) == 0
+    captured = capsys.readouterr()
+    assert "[dense]  degraded" in captured.out
+    assert "[hybrid]  degraded" in captured.out
+    assert "lexical-only RRF" in captured.out
+    assert captured.err == ""
+    # --top-k is honoured: three rows per populated tier, none for dense.
+    assert _rank_lines(_tier_block(captured.out, "lexical")) == 3
+    assert _rank_lines(_tier_block(captured.out, "hybrid")) == 3
+    assert _rank_lines(_tier_block(captured.out, "dense")) == 0
 
 
-def test_cli_compare_degrades_when_dense_fails_at_search(capsys):
-    # Adapter reports dense as available (import succeeds) but search raises
-    # RuntimeError. The CLI must degrade gracefully: exit 0, no exception, and
-    # the failing dense backend must never be re-invoked for the fallback's
-    # hybrid tier (pure lexical-only hybrid).
+def test_cli_compare_reports_dense_search_error_per_tier(capsys):
+    # A present but failing dense backend is an error per tier, not a silent
+    # fallback: lexical still runs, dense and hybrid are labelled errored,
+    # and the CLI exits non-zero instead of printing fake fusion scores.
     from embed_playground.cli import main
     from embed_playground.eval import set_dense_adapter
 
@@ -303,11 +330,49 @@ def test_cli_compare_degrades_when_dense_fails_at_search(capsys):
     # inject a dummy adapter through the public seam.
     set_dense_adapter(FailingSearchAdapter())  # type: ignore[arg-type]
     try:
-        assert main(["compare", "flash loan"]) == 0
-        err = capsys.readouterr().err
-        assert "dense" in err and "lexical vs hybrid" in err
+        assert main(["compare", "flash loan", "--top-k", "3"]) == 1
     finally:
         set_dense_adapter(None)
+    out = capsys.readouterr().out
+    assert "[lexical]" in out
+    assert "[dense]  errored — adapter search failed" in out
+    assert "[hybrid]  errored — adapter search failed" in out
+
+
+def test_compare_reports_per_tier_status_without_dense():
+    assert dense_available() is False
+    results = compare("flash loan mechanics", top_k=3)
+
+    assert [(r.tier, r.status) for r in results] == [
+        ("lexical", STATUS_OK),
+        ("dense", STATUS_DEGRADED),
+        ("hybrid", STATUS_DEGRADED),
+    ]
+    lexical_ids = [d.id for d, _ in results[0].results]
+    hybrid_ids = [d.id for d, _ in results[2].results]
+    # Hybrid ran lexical-only RRF: same order as lexical, but labelled.
+    assert hybrid_ids == lexical_ids
+    assert "dense" in results[1].reason.lower()
+    assert "lexical-only" in results[2].reason.lower()
+
+
+def test_compare_honors_top_k():
+    results = compare("flash loan", top_k=10)
+    by_tier = {r.tier: r for r in results}
+    assert len(by_tier["lexical"].results) == 10
+    assert len(by_tier["hybrid"].results) == 10
+    assert by_tier["dense"].results == ()
+
+
+def test_cli_compare_does_not_present_fallback_as_fusion(capsys):
+    from embed_playground.cli import main
+
+    assert main(["compare", "flash loan", "--top-k", "3"]) == 0
+    out = capsys.readouterr().out
+    hybrid = _tier_block(out, "hybrid")
+    assert "degraded" in hybrid
+    # A degraded tier must not print fusion-looking scores.
+    assert not re.search(r"\d+\.\d{4}", hybrid)
 
 
 def test_rank_hybrid_lexical_only_with_allow_dense_false():
@@ -374,8 +439,8 @@ def test_broken_dense_install_lexical_works_and_dense_degrades():
 
         # Hybrid falls back to lexical-only RRF (no traceback).
         hyb = rank("flash loan mechanics", "hybrid", top_k=5)
-        assert [
-            d.id for d, _ in hyb
-        ] == [d.id for d, _ in INDEX.search("flash loan mechanics", top_k=5)]
+        assert [d.id for d, _ in hyb] == [
+            d.id for d, _ in INDEX.search("flash loan mechanics", top_k=5)
+        ]
     finally:
         sys.meta_path = original_meta_path

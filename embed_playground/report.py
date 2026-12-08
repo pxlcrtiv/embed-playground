@@ -6,6 +6,7 @@ import json
 
 from .backends import EvalMetrics
 from .core import Doc
+from .eval import STATUS_DEGRADED, STATUS_ERRORED, STATUS_OK, TierResult
 
 
 def render_results(query: str, tier: str, results: list[tuple[Doc, float]], top_k: int) -> str:
@@ -29,13 +30,31 @@ def render_snippet(doc: Doc, width: int = 110) -> str:
     return text if len(text) <= width else text[: width - 1] + "…"
 
 
-def render_comparison(query: str, rows: list[tuple[str, list[tuple[Doc, float]]]]) -> str:
-    """Lexical vs dense vs hybrid side-by-side (per tier, ranked)."""
+def render_comparison(query: str, results: list[TierResult]) -> str:
+    """Lexical vs dense vs hybrid side-by-side, labelling any non-ok tier.
+
+    A degraded or errored tier is labelled with its reason and, where it
+    produced a ranking, shows no score: a single-list RRF fallback must never
+    look like a real fusion just because its numbers are printed.
+    """
     out = [f"query: {query!r}", ""]
-    for tier, results in rows:
-        out.append(f"  [{tier}]")
-        for rank, (doc, score) in enumerate(results[:5], start=1):
-            out.append(f"    {rank}. {doc.id:<6} {score:<8.4f} {doc.category:<10} {doc.title}")
+    for result in results:
+        header = f"  [{result.tier}]"
+        if result.status == STATUS_DEGRADED:
+            header += f"  degraded — {result.reason}"
+        elif result.status == STATUS_ERRORED:
+            header += f"  errored — {result.reason}"
+        out.append(header)
+        if not result.results:
+            out.append("    (no results)")
+            out.append("")
+            continue
+        if result.status == STATUS_OK:
+            for rank, (doc, score) in enumerate(result.results, start=1):
+                out.append(f"    {rank}. {doc.id:<6} {score:<8.4f} {doc.category:<10} {doc.title}")
+        else:
+            for rank, (doc, _score) in enumerate(result.results, start=1):
+                out.append(f"    {rank}. {doc.id:<6} {'—':<8} {doc.category:<10} {doc.title}")
         out.append("")
     return "\n".join(out).rstrip()
 
