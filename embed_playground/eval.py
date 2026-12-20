@@ -54,6 +54,7 @@ __all__ = [
     "compare_exit_code",
     "dense_available",
     "evaluate",
+    "index",
     "rank",
     "rank_query",
     "set_dense_adapter",
@@ -126,9 +127,17 @@ def set_dense_adapter(adapter: DenseBackend | None) -> None:
 
 
 @lru_cache(maxsize=1)
-def _index() -> TfidfIndex:
-    """One TF-IDF index over the bundled corpus, shared by every rank() call."""
+def index() -> TfidfIndex:
+    """One TF-IDF index over the bundled corpus, shared by every rank() call.
+
+    Public owner of the cached index: cli.py, app.py and rank() all consume
+    this instead of constructing their own TfidfIndex(load_corpus()).
+    """
     return TfidfIndex(load_corpus())
+
+
+# Backward-compatible alias for callers (and tests) that used the private name.
+_index = index
 
 
 def _dense_status() -> tuple[bool, str]:

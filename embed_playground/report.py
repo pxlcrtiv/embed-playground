@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import json
 
-from .backends import EvalMetrics
 from .core import Doc
-from .eval import STATUS_DEGRADED, STATUS_ERRORED, STATUS_OK, TierResult
+from .eval import (
+    STATUS_DEGRADED,
+    STATUS_ERRORED,
+    STATUS_OK,
+    EvalMetrics,
+    TierResult,
+)
 
 
 def render_results(query: str, tier: str, results: list[tuple[Doc, float]], top_k: int) -> str:

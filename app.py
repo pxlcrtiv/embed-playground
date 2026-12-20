@@ -9,12 +9,10 @@ RRF hybrid work offline with zero dependencies.
 
 from __future__ import annotations
 
-from functools import lru_cache
-
 import streamlit as st
 
-from embed_playground.core import TfidfIndex
 from embed_playground.eval import dense_backend, evaluate, rank
+from embed_playground.eval import index as _eval_index
 from embed_playground.report import render_snippet
 
 st.set_page_config(page_title="embed-playground", page_icon="🔍", layout="wide")
@@ -22,16 +20,10 @@ st.title("🔍 embed-playground")
 st.caption("Lexical (TF-IDF) vs dense (sentence-transformers) vs hybrid (RRF) on a bundled DeFi/Web3 corpus — nothing leaves your machine.")
 
 
-@lru_cache(maxsize=1)
-def get_index() -> TfidfIndex:
-    return TfidfIndex(_docs())
-
-
-@lru_cache(maxsize=1)
-def _docs():
-    from embed_playground.backends import load_corpus
-
-    return load_corpus()
+def get_index():
+    # Single owner of the cached TF-IDF index lives in embed_playground.eval.
+    # Kept as a thin accessor for the Streamlit UI and any callers.
+    return _eval_index()
 
 
 # The deep module decides whether the dense tier is usable; the playground
