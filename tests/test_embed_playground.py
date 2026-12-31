@@ -14,7 +14,6 @@ import re
 
 import pytest
 
-from embed_playground.backends import evaluate as backends_evaluate
 from embed_playground.backends import load_corpus as backends_load_corpus
 from embed_playground.backends import load_queries as backends_load_queries
 from embed_playground.core import TfidfIndex, rank_by_score, rrf_score, tokenize
@@ -23,6 +22,7 @@ from embed_playground.eval import (
     STATUS_OK,
     compare,
     dense_available,
+    evaluate,
     rank,
     set_dense_adapter,
 )
@@ -217,25 +217,31 @@ def test_rank_by_score_ties_break_by_doc_id():
 # benchmark (unchanged behaviour, deep entry point)
 # ---------------------------------------------------------------------------
 def test_eval_lexical_golden():
-    m = backends_evaluate("lexical", INDEX)
+    m = evaluate("lexical")
+    assert m.status == STATUS_OK
     assert m.recall_at_5 == pytest.approx(0.75, abs=1e-9)  # 12/16
     assert m.mrr == pytest.approx(0.625, abs=1e-9)
     misses = {p["id"] for p in m.per_query if p["hit@5"] == 0}
     assert misses == {"q02", "q06", "q07", "q14"}
 
 
-def test_eval_hybrid_without_dense_falls_back_to_lexical():
-    m_lex = backends_evaluate("lexical", INDEX)
-    m_hyb = backends_evaluate("hybrid", INDEX, dense=None)
+def test_eval_hybrid_without_dense_falls_back_to_lexical_and_says_so():
+    m_lex = evaluate("lexical")
+    m_hyb = evaluate("hybrid")
+    # The hybrid numbers are the lexical-only fallback, and the metrics say so
+    # instead of presenting them as a fusion.
+    assert m_hyb.status == STATUS_DEGRADED
+    assert m_hyb.reason == "dense unavailable; lexical-only RRF, not a fusion"
     assert m_hyb.recall_at_5 == m_lex.recall_at_5
     assert m_hyb.mrr == m_lex.mrr
 
 
 def test_eval_metrics_as_dict_shape():
-    m = backends_evaluate("lexical", INDEX)
+    m = evaluate("lexical")
     d = m.as_dict()
     assert d["tier"] == "lexical" and d["queries"] == 16
     assert "recall@5" in d and "mrr" in d
+    assert d["status"] == STATUS_OK
 
 
 # ---------------------------------------------------------------------------

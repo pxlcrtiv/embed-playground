@@ -7,10 +7,11 @@ import sys
 
 from . import __version__
 from .eval import (
+    STATUS_DEGRADED,
+    STATUS_ERRORED,
     TIERS,
     compare,
     compare_exit_code,
-    dense_backend,
     evaluate,
     rank,
 )
@@ -109,11 +110,10 @@ def main(argv: list[str] | None = None) -> int:
         return compare_exit_code(results)
 
     if args.command == "eval":
-        try:
-            dense = dense_backend() if args.tier in ("dense", "hybrid") else None
-            metrics = evaluate(args.tier, index, dense)
-        except RuntimeError as exc:
-            print(f"error: {exc}", file=sys.stderr)
+        metrics = evaluate(args.tier)
+        if metrics.status == STATUS_ERRORED:
+            # A required dense tier did not run: report why with no numbers.
+            print(render_eval(metrics), file=sys.stderr)
             return EXIT_NO_BACKEND
         if args.format == "csv":
             print(render_eval_csv(metrics), end="")
@@ -121,6 +121,10 @@ def main(argv: list[str] | None = None) -> int:
             print(render_eval_json(metrics, detail=args.detail), end="")
         else:
             print(render_eval(metrics, detail=args.detail))
+        if metrics.status == STATUS_DEGRADED:
+            # A run on a fallback is not a success for the tier that was asked
+            # for: exit non-zero so CI cannot trust a lexical-only hybrid number.
+            return EXIT_ERROR
         return EXIT_OK
 
     if args.command == "app":

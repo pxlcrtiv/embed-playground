@@ -11,8 +11,13 @@ from __future__ import annotations
 
 import streamlit as st
 
-from embed_playground.eval import dense_backend, evaluate, rank
-from embed_playground.eval import index as _eval_index
+from embed_playground.eval import (
+    STATUS_DEGRADED,
+    STATUS_ERRORED,
+    dense_backend,
+    evaluate,
+    rank,
+)
 from embed_playground.report import render_snippet
 
 st.set_page_config(page_title="embed-playground", page_icon="🔍", layout="wide")
@@ -20,16 +25,9 @@ st.title("🔍 embed-playground")
 st.caption("Lexical (TF-IDF) vs dense (sentence-transformers) vs hybrid (RRF) on a bundled DeFi/Web3 corpus — nothing leaves your machine.")
 
 
-def get_index():
-    # Single owner of the cached TF-IDF index lives in embed_playground.eval.
-    # Kept as a thin accessor for the Streamlit UI and any callers.
-    return _eval_index()
-
-
 # The deep module decides whether the dense tier is usable; the playground
 # crosses that seam to build the engine and the tier list itself.
 dense = dense_backend()
-index = get_index()
 tiers = ["lexical", "hybrid"] + (["dense"] if dense else [])
 
 with st.sidebar:
@@ -72,8 +70,13 @@ if query.strip():
         with st.expander("Benchmark this tier"):
             cola, colb = st.columns(2)
             if cola.button(f"Run eval ({tier})"):
-                m = evaluate(tier, index, dense)
-                cola.write(f"**recall@5** {m.recall_at_5:.1%} · **MRR** {m.mrr:.3f}")
+                m = evaluate(tier)
+                if m.status == STATUS_ERRORED:
+                    cola.error(f"eval errored: {m.reason}")
+                else:
+                    cola.write(f"**recall@5** {m.recall_at_5:.1%} · **MRR** {m.mrr:.3f}")
+                    if m.status == STATUS_DEGRADED:
+                        cola.warning(f"eval degraded — {m.reason}")
     except Exception as exc:  # noqa: BLE001 - UI boundary
         st.error(str(exc))
 else:

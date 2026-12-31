@@ -10,6 +10,10 @@ Verifies:
 
 from __future__ import annotations
 
+import pytest
+
+from embed_playground.eval import STATUS_OK
+
 
 # ---------------------------------------------------------------------------
 # Module-level symbol checks
@@ -92,13 +96,13 @@ def test_facade_rank_query_matches_eval_module():
 
 
 def test_facade_evaluate_matches_eval_module():
-    from embed_playground import data
+    from embed_playground import eval as eval_mod
     from embed_playground.backends import evaluate
-    from embed_playground.core import TfidfIndex
 
-    corpus = data.load_corpus()
-    index = TfidfIndex(corpus)
-    fac = evaluate("lexical", index)
-    direct = evaluate("lexical", index)
-    assert fac.recall_at_5 == direct.recall_at_5
-    assert fac.mrr == direct.mrr
+    # The facade re-exports the deep seam itself, not a copy with the old
+    # (tier, index, dense) signature.
+    assert evaluate is eval_mod.evaluate
+    metrics = evaluate("lexical")
+    assert metrics.recall_at_5 == pytest.approx(0.75, abs=1e-9)
+    assert metrics.mrr == pytest.approx(0.625, abs=1e-9)
+    assert metrics.status == STATUS_OK

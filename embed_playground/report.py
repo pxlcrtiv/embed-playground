@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 
 from .core import Doc
@@ -65,11 +67,16 @@ def render_comparison(query: str, results: list[TierResult]) -> str:
 
 
 def render_eval(metrics: EvalMetrics, detail: bool = False) -> str:
-    lines = [
-        f"tier: {metrics.tier}",
-        f"recall@5: {metrics.recall_at_5:.1%} ({round(metrics.recall_at_5 * metrics.queries)}/{metrics.queries})",
-        f"mrr:      {metrics.mrr:.3f}",
-    ]
+    lines = [f"tier: {metrics.tier}"]
+    if metrics.status != STATUS_OK:
+        lines.append(f"status: {metrics.status}")
+        lines.append(f"reason: {metrics.reason}")
+    if metrics.status == STATUS_ERRORED:
+        # A tier that did not run must not print a 0.0 score that looks like a
+        # real (failed) result.
+        return "\n".join(lines)
+    lines.append(f"recall@5: {metrics.recall_at_5:.1%} ({round(metrics.recall_at_5 * metrics.queries)}/{metrics.queries})")
+    lines.append(f"mrr:      {metrics.mrr:.3f}")
     if detail:
         lines.append("")
         lines.append("per-query (hit@5, reciprocal rank):")
@@ -79,10 +86,21 @@ def render_eval(metrics: EvalMetrics, detail: bool = False) -> str:
 
 
 def render_eval_csv(metrics: EvalMetrics) -> str:
-    rows = ["tier,queries,recall@5,mrr"]
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(["tier", "queries", "recall@5", "mrr", "status", "reason"])
     m = metrics.as_dict()
-    rows.append(f"{m['tier']},{m['queries']},{m['recall@5']},{m['mrr']}")
-    return "\n".join(rows) + "\n"
+    writer.writerow(
+        [
+            m["tier"],
+            m["queries"],
+            m["recall@5"],
+            m["mrr"],
+            m["status"],
+            m["reason"],
+        ]
+    )
+    return buffer.getvalue()
 
 
 def render_eval_json(metrics: EvalMetrics, detail: bool = False) -> str:
