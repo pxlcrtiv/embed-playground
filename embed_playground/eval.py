@@ -13,6 +13,12 @@ Public interface (depth):
                                 tier with status/reason, so a fallback is
                                 labelled instead of looking like a fusion.
                                 This replaces the CLI's nested retry loop.
+    evaluate(tier)          - the benchmark interface. Owns the same tier
+                                provisioning (cached index, dense backend once
+                                per process) as rank()/compare() and returns
+                                EvalMetrics carrying the tier status/reason, so
+                                a degraded hybrid says so instead of printing
+                                numbers that look like a fusion.
     dense_available()         - the single "is the dense tier available?"
                                 decision (the module's seam).
     set_dense_adapter(adapter)
@@ -44,6 +50,7 @@ from .data import load_corpus, load_queries
 from .dense import DenseBackend
 
 __all__ = [
+    "HYBRID_DEGRADED_REASON",
     "STATUS_DEGRADED",
     "STATUS_ERRORED",
     "STATUS_OK",
@@ -70,6 +77,10 @@ STATUS_ERRORED: TierStatus = "errored"
 # disagree about which tiers exist or in what order they are reported.
 TIERS: tuple[str, ...] = ("lexical", "dense", "hybrid")
 
+# The one wording for the hybrid fallback, shared with compare(): a benchmark
+# labelled hybrid that ran lexical-only must say exactly what compare() says.
+HYBRID_DEGRADED_REASON = "dense unavailable; lexical-only RRF, not a fusion"
+
 
 @dataclass(frozen=True)
 class TierResult:
@@ -94,6 +105,12 @@ class EvalMetrics:
     recall_at_5: float
     mrr: float
     per_query: list[dict] = field(default_factory=list)
+    # The status the CLI is allowed to show: STATUS_OK (ran as advertised),
+    # STATUS_DEGRADED (ran on a fallback and is not what it advertises) or
+    # STATUS_ERRORED (a required tier did not run, so no numbers exist).
+    # reason explains every non-ok tier; it is empty when status is ok.
+    status: TierStatus = STATUS_OK
+    reason: str = ""
 
     def as_dict(self) -> dict:
         return {
@@ -101,6 +118,8 @@ class EvalMetrics:
             "queries": self.queries,
             "recall@5": round(self.recall_at_5, 4),
             "mrr": round(self.mrr, 4),
+            "status": self.status,
+            "reason": self.reason,
         }
 
 
@@ -348,7 +367,7 @@ def compare(query: str, top_k: int = 5) -> list[TierResult]:
                     tier,
                     STATUS_DEGRADED,
                     tuple(ranked),
-                    "dense unavailable; lexical-only RRF, not a fusion",
+                    HYBRID_DEGRADED_REASON,
                 )
             )
         else:
@@ -361,31 +380,86 @@ def compare_exit_code(results: list[TierResult]) -> int:
     return 0 if all(r.status != STATUS_ERRORED for r in results) else 1
 
 
-def evaluate(tier: str, index: TfidfIndex, dense: DenseBackend | None = None) -> EvalMetrics:
+def evaluate(tier: str) -> EvalMetrics:
     """Recall@5 and MRR over the bundled benchmark for one tier.
 
-    The evaluation still takes the index and the dense backend from the
-    caller (it is the benchmark harness, not the search entry point); the
-    search entry point that decides availability is rank().
+    Ownership (depth): this is the benchmark harness, but it owns the same tier
+    provisioning as rank()/compare(). It loads the shared cached index
+    (index()) and provisions the dense backend once per process
+    (dense_backend()) when the tier needs it; the lexical tier never touches
+    the optional dependency, so a broken sentence-transformers install cannot
+    turn a lexical benchmark into an error. The hybrid fallback wording is the
+    one compare() reports, so the two seams cannot disagree about a fallback.
+
+    Args:
+        tier: One of "lexical", "dense", "hybrid".
+
+    Returns:
+        EvalMetrics carrying the benchmark numbers plus the tier status/reason:
+        STATUS_OK when the tier ran as advertised; STATUS_DEGRADED for hybrid
+        when dense is unavailable (the numbers are the lexical-only RRF
+        fallback, not a fusion); STATUS_ERRORED when a required dense tier is
+        unavailable or its search fails (no numbers were produced, so per_query
+        is empty and the reason says why). It does not raise for an unavailable
+        or failing dense tier; the caller decides the exit status.
     """
+    if tier not in TIERS:
+        raise ValueError(f"unknown tier: {tier}")
+
     queries = load_queries()
+    index_ = index()
+    dense = None
+    dense_reason = ""
+    if tier in ("dense", "hybrid"):
+        try:
+            dense = dense_backend()
+        except Exception as exc:  # noqa: BLE001 - a provisioning failure is an errored tier
+            dense_reason = str(exc) or type(exc).__name__
+        if dense is None and not dense_reason:
+            _, dense_reason = _dense_status()
+
+    if tier == "dense" and dense is None:
+        return EvalMetrics(
+            tier=tier,
+            queries=len(queries),
+            recall_at_5=0.0,
+            mrr=0.0,
+            per_query=[],
+            status=STATUS_ERRORED,
+            reason=f"dense unavailable: {dense_reason}",
+        )
+
     per: list[dict] = []
     tp = 0.0
     rr_sum = 0.0
-    for q in queries:
-        ranked = rank_query(tier, index, dense, q.query, top_k=50)
-        ranked_ids = [d.id for d, _ in ranked]
-        hits = [i for i, doc_id in enumerate(ranked_ids) if doc_id in q.relevant and i < 5]
-        hit = 1 if hits else 0
-        tp += hit
-        rr = 1.0 / (hits[0] + 1) if hits else 0.0
-        rr_sum += rr
-        per.append({"id": q.id, "intent": q.intent, "hit@5": hit, "rr": round(rr, 4)})
+    try:
+        for q in queries:
+            ranked = _rank_impl(q.query, tier, index_, dense, top_k=50)
+            ranked_ids = [d.id for d, _ in ranked]
+            hits = [i for i, doc_id in enumerate(ranked_ids) if doc_id in q.relevant and i < 5]
+            hit = 1 if hits else 0
+            tp += hit
+            rr = 1.0 / (hits[0] + 1) if hits else 0.0
+            rr_sum += rr
+            per.append({"id": q.id, "intent": q.intent, "hit@5": hit, "rr": round(rr, 4)})
+    except Exception as exc:  # noqa: BLE001 - a failed tier is reported, not raised
+        return EvalMetrics(
+            tier=tier,
+            queries=len(queries),
+            recall_at_5=0.0,
+            mrr=0.0,
+            per_query=[],
+            status=STATUS_ERRORED,
+            reason=str(exc) or type(exc).__name__,
+        )
     n = len(queries)
+    degraded = tier == "hybrid" and dense is None
     return EvalMetrics(
         tier=tier,
         queries=n,
         recall_at_5=tp / n,
         mrr=rr_sum / n,
         per_query=per,
+        status=STATUS_DEGRADED if degraded else STATUS_OK,
+        reason=HYBRID_DEGRADED_REASON if degraded else "",
     )
